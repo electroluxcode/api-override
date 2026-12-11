@@ -2,6 +2,7 @@
 // content.js 先注入 vendor/mock.js 再注入 main.js。修改页面 hook 行为只改这里，不再手工维护静态脚本。
 import { FILTER_TYPE, OVERRIDE_MODE, RESPONSE_TYPE } from './constants';
 import { PAGE_SCRIPT_EVENT, PAGE_SETTINGS_CACHE_KEY } from './messaging';
+import type { RuleLike } from './types';
 // 内置 Mock.js 已由 content.js 预先注入的 vendor/mock.js 挂到 window.Mock，页面与规则（覆盖内容、专家函数）可直接调用；
 // 内部模板处理统一使用这里的引用，避免页面后续加载自己的 Mock 影响行为
 const vendoredMock = (globalThis as any).Mock;
@@ -126,6 +127,62 @@ const bodyMatchContains = (pattern: string, body: unknown): boolean => {
 };
 // 规则是否配置了 Body 匹配（空串视为未配置，只作兜底）
 const hasBodyCondition = (item: any): boolean => typeof item?.matchBody === 'string' && !!item.matchBody.trim();
+
+// JSON 字符串展开为对象。对对象取快照，避免业务代码后续修改影响控制台中的值。
+const snapshotBody = (body: unknown): unknown => {
+  if (typeof body === 'string') {
+    const parsed = tryParseJson(body);
+    return parsed === undefined ? body : parsed;
+  }
+  try {
+    return structuredClone(body);
+  } catch {
+    return body;
+  }
+};
+
+// 只在页面 Console 中对比响应。匹配日志继续只上报规则判定信息。
+const logOverride = (method: string, url: string, rule: RuleLike, original: unknown, result: unknown) => {
+  try {
+    const path = new URL(url, window.location.href).pathname;
+    console.groupCollapsed(`🎯🎯[API Override] ${method || 'GET'} ${path}`);
+    try {
+      console.log('原始响应体', original);
+      console.log('Mock 后的响应体', snapshotBody(result));
+      console.log('命中的规则', {
+        name: rule.label || '(未命名)',
+        id: rule.key,
+        match: rule.match?.split(/[?#]/)[0],
+        filterType: rule.filterType || FILTER_TYPE.NORMAL,
+        method: rule.limitMethod || 'ALL',
+        mode: rule.isExpert ? 'expert' : rule.overrideMode || OVERRIDE_MODE.FULL,
+        type: rule.responseType || RESPONSE_TYPE.JSON,
+        hasBodyCondition: hasBodyCondition(rule)
+      });
+    } finally {
+      console.groupEnd();
+    }
+  } catch {
+    // 页面可能重写 console，打印失败时仍需交付响应。
+  }
+};
+
+const logFetchOverride = async (method: string, url: string, rule: RuleLike, response: Response, original: string | undefined, body: Uint8Array) => {
+  try {
+    // 优先复用增量覆盖和专家函数已读取的原文。其他文本只读副本，异步打印。
+    if (original === undefined) {
+      const type = response.headers.get('content-type') || '';
+      if (/text\/event-stream/i.test(type)) original = '[流式响应]';
+      else if (/^(image|video|audio)\/|application\/octet-stream/i.test(type)) original = '[二进制响应] ' + type;
+      else original = await response.clone().text();
+    }
+    const result = rule.responseType === RESPONSE_TYPE.FILE ? body : new TextDecoder().decode(body);
+    logOverride(method, url, rule, snapshotBody(original), result);
+  } catch {
+    // 即使原始响应无法读取，也保留页面收到的结果。
+    logOverride(method, url, rule, '[原始响应不可读]', body);
+  }
+};
 
 // 上报匹配判定日志：经页面事件中继到面板的"匹配日志"展示（url/body 截断，避免刷爆消息通道）
 // 附带匹配时刻脚本实际持有的规则数——排查"面板有规则但未命中"（脚本拿到的规则与面板不一致）的关键线索
@@ -294,13 +351,16 @@ const ajax_interceptor_qoweifjqon = {
   },
   originalXHR: window.XMLHttpRequest,
   myXHR: function () {
-    let pageScriptEventDispatched = false;
+    let responseHandled = false;
     const modifyResponse = () => {
+      // 同一请求的 readystatechange(DONE) 和 load 只执行一次动态规则。
+      if (responseHandled) return;
       const [method, requestUrl] = this._openArgs;
       const queryParams = ajax_interceptor_qoweifjqon.getRequestParams(requestUrl);
       const [requestPayload] = this._sendArgs;
       const matchedInterface = this._matchedInterface;
       if (matchedInterface && hasResponseOverride(matchedInterface)) {
+        const original = snapshotBody(xhr.response);
         const {
           overrideTxt,
           overrideResponseFunc,
@@ -366,17 +426,11 @@ const ajax_interceptor_qoweifjqon = {
         else if (responseType === RESPONSE_TYPE.HTML && noContentType) this._responseHeaders['Content-Type'] = 'text/html';
         else if (responseType === RESPONSE_TYPE.CSS && noContentType) this._responseHeaders['Content-Type'] = 'text/css';
         else if (responseType === RESPONSE_TYPE.TEXT && noContentType) this._responseHeaders['Content-Type'] = 'text/plain';
-        if (!pageScriptEventDispatched) {
-          window.dispatchEvent(
-            new CustomEvent(PAGE_SCRIPT_EVENT, {
-              detail: {
-                url: this.responseURL,
-                match
-              }
-            })
-          );
-          pageScriptEventDispatched = true;
-        }
+        responseHandled = true;
+        logOverride(method, requestUrl, matchedInterface, original, this.response);
+        window.dispatchEvent(new CustomEvent(PAGE_SCRIPT_EVENT, {
+          detail: { url: this.responseURL, match }
+        }));
       }
     };
 
@@ -402,6 +456,12 @@ const ajax_interceptor_qoweifjqon = {
         continue;
       } else if (attr === 'open') {
         this.open = (...args) => {
+          responseHandled = false;
+          this._response = undefined;
+          this._responseText = undefined;
+          this._status = undefined;
+          this._statusText = undefined;
+          this._responseHeaders = undefined;
           this._openArgs = args;
           const [method, requestUrl] = args;
           this._matchedInterface = ajax_interceptor_qoweifjqon.getMatchedInterface({
@@ -688,6 +748,7 @@ const ajax_interceptor_qoweifjqon = {
             }
           })
         );
+        let originalText: string | undefined;
         const { overrideTxt, overrideResponseFunc, responseType = RESPONSE_TYPE.JSON, responseFileData, responseHeaders, overrideMode, isExpert = false } = matchedInterface;
         let overrideResponse;
         let overrideStatus;
@@ -698,7 +759,7 @@ const ajax_interceptor_qoweifjqon = {
         } else if (overrideTxt && !isExpert) {
           // 普通模式支持全量或 JSON 增量覆盖；覆盖内容先经过 Mock.js 模板处理
           const mockedTxt = mockResponseText(overrideTxt, responseType);
-          const originalText = responseType === RESPONSE_TYPE.JSON ? await response.clone().text() : '';
+          if (responseType === RESPONSE_TYPE.JSON) originalText = await response.clone().text();
           overrideResponse = overrideMode === OVERRIDE_MODE.INCREMENTAL && responseType === RESPONSE_TYPE.JSON ? mergeJsonResponse(originalText, mockedTxt) : mockedTxt;
           // 状态用200覆盖
           if (ajax_interceptor_qoweifjqon.settings.ajaxInterceptor_always200On && response.status !== 200) {
@@ -708,14 +769,14 @@ const ajax_interceptor_qoweifjqon = {
         } else if (overrideResponseFunc && isExpert) {
           // 专业模式，用函数替换
           const queryParams = ajax_interceptor_qoweifjqon.getRequestParams(requestUrl);
-          const orgResponse = await getOriginalResponse(response.body);
+          originalText = await getOriginalResponse(response.body);
           const funcArgs = {
             method: data?.method,
             payload: {
               queryParams,
               requestPayload: data?.body
             },
-            orgResponse,
+            orgResponse: originalText,
             orgStatus: response.status,
             orgStatusText: response.statusText
           };
@@ -772,6 +833,7 @@ const ajax_interceptor_qoweifjqon = {
             proxy[key] = proxy[key].bind(newResponse);
           }
         }
+        void logFetchOverride(data?.method || requestUrl?.method, inputUrl, matchedInterface, response, originalText, body);
         return proxy;
       } else {
         return response;
